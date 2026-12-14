@@ -1,22 +1,19 @@
 # awsx: one AWS profile per account behind Okta SAML tiles (awslogin / awsp / awsx).
 # Enabled and configured from the private flake input (see flake.nix).
+# The same Python code runs on Windows, installed by aws/windows/install.ps1.
 { config, pkgs, lib, ... }:
 let
   cfg = config.programs.awsx;
 
-  # Okta Identity Engine sign-in (password + Okta Verify push), SAML roles, STS.
-  awsxOkta = pkgs.writers.writePython3Bin "awsx-okta" { flakeIgnore = [ "E501" ]; }
-    (builtins.readFile ./aws/awsx_okta.py);
-
-  awsx = pkgs.writeShellApplication {
-    name = "awsx";
-    runtimeInputs = [ awsxOkta pkgs.fzf pkgs.gawk pkgs.coreutils ];
-    runtimeEnv = {
-      AWSX_TILES = lib.concatStringsSep " " (lib.mapAttrsToList (name: url: "${name}=${url}") cfg.tiles);
-      AWSX_OKTA_USER = cfg.oktaUser;
-    };
-    text = builtins.readFile ./aws/awsx.sh;
-  };
+  # awsx.py (commands) imports awsx_okta.py (Okta sign-in, SAML roles, STS) from its own directory.
+  awsx = pkgs.runCommand "awsx" { nativeBuildInputs = [ pkgs.makeWrapper pkgs.python3Packages.flake8 ]; } ''
+    flake8 --ignore E501 ${./aws/awsx.py} ${./aws/awsx_okta.py}
+    install -Dm644 ${./aws/awsx.py} $out/libexec/awsx/awsx.py
+    install -Dm644 ${./aws/awsx_okta.py} $out/libexec/awsx/awsx_okta.py
+    makeWrapper ${pkgs.python3.interpreter} $out/bin/awsx \
+      --add-flags $out/libexec/awsx/awsx.py \
+      --prefix PATH : ${lib.makeBinPath [ pkgs.fzf ]}
+  '';
 in
 {
   options.programs.awsx = {
@@ -36,6 +33,12 @@ in
 
   config = lib.mkIf cfg.enable {
     home.packages = [ awsx ];
+
+    # Same file the Windows installer writes.
+    home.file.".aws/awsx/config".text = lib.generators.toINI { } {
+      okta.user = cfg.oktaUser;
+      inherit (cfg) tiles;
+    };
 
     programs.zsh.initContent = ''
       # awsp must be a function so it can export AWS_PROFILE into this shell.

@@ -1,14 +1,8 @@
-"""awsx-okta: AWS credentials from Okta Identity Engine tiles via Okta Verify push.
+"""Okta Identity Engine sign-in (password + Okta Verify push), SAML roles and STS for awsx.
 
-usage:
-  awsx-okta saml <tile-url>                           base64 SAMLResponse on stdout
-  awsx-okta roles < saml                              per account: "Account: name (id)", role ARNs, blank line
-  awsx-okta sts <profile> <role-arn> <seconds> < saml assume the role, write <profile> credentials
-
-The Okta session cookie is kept in $AWSX_DIR/okta-cookies.txt, so `saml` for any
-tile reuses it and needs no push until the Okta session ends.
-`sts` exits with status 3 when the role does not allow that session length.
-Env: AWSX_OKTA_USER (Okta username), AWSX_DIR, AWS_SHARED_CREDENTIALS_FILE.
+The Okta session cookies live in the file given to OktaHttp, so a SAML response
+for any tile reuses the session and needs no push until the Okta session ends.
+Standard library only; works on macOS and Windows.
 """
 import base64
 import datetime
@@ -17,7 +11,6 @@ import http.cookiejar
 import json
 import os
 import re
-import subprocess
 import sys
 import tempfile
 import time
@@ -27,13 +20,13 @@ import urllib.request
 import xml.etree.ElementTree as ET
 
 ION = "application/ion+json; okta-version=1.0.0"
-USER_AGENT = "Mozilla/5.0 (Macintosh) awsx-okta"
-KEYCHAIN_SERVICE = "awsx-okta"
+# Names the real OS so Okta applies the sign-in policy for the device actually used.
+_PLATFORM = {"win32": "Windows NT 10.0", "darwin": "Macintosh"}.get(sys.platform, "X11; Linux x86_64")
+USER_AGENT = f"Mozilla/5.0 ({_PLATFORM}) awsx"
 PUSH_TIMEOUT = 180
 ROLE_ATTRIBUTE = "https://aws.amazon.com/SAML/Attributes/Role"
 SIGNIN_URL = "https://signin.aws.amazon.com/saml"
 STS_URL = "https://sts.amazonaws.com/"
-EXIT_DURATION = 3
 
 
 class AwsxError(Exception):
@@ -246,28 +239,16 @@ def roles_from_assertion(saml_b64):
     return pairs
 
 
-def signin_account_labels(page):
-    """{account_id: 'Account: name (id)'} from the AWS SAML sign-in page."""
-    labels = {}
+def signin_account_names(page):
+    """{account_id: name} from the AWS SAML sign-in page ('Account: name (id)'; '' when unnamed)."""
+    names = {}
     for text in re.findall(r'class="saml-account-name"[^>]*>([^<]*)<', page):
         text = html.unescape(text).strip()
         m = re.search(r"(\d{12})\)?$", text)
         if m:
-            labels[m.group(1)] = text
-    return labels
-
-
-def format_roles(pairs, labels):
-    """Per account: 'Account: name (id)', its role ARNs, a blank line."""
-    by_account = {}
-    for role, _ in pairs:
-        roles = by_account.setdefault(role.split(":")[4], [])
-        if role not in roles:
-            roles.append(role)
-    lines = []
-    for account, roles in by_account.items():
-        lines += [labels.get(account, f"Account: {account}"), *roles, ""]
-    return "".join(line + "\n" for line in lines)
+            name = re.sub(r"^Account:\s*", "", text)
+            names[m.group(1)] = re.sub(r"\s*\(?\d{12}\)?$", "", name).strip()
+    return names
 
 
 def _post_form(url, data):
@@ -280,12 +261,27 @@ def _post_form(url, data):
         return e.code, e.read()
 
 
-def account_labels(saml_b64):
+def _account_names(saml_b64):
     destination = _assertion_root(saml_b64).get("Destination") or SIGNIN_URL
     status, body = _post_form(destination, urllib.parse.urlencode({"SAMLResponse": saml_b64}).encode())
     if status != 200:
         raise AwsxError(f"AWS sign-in page returned HTTP {status}")
-    return signin_account_labels(body.decode("utf-8", "replace"))
+    return signin_account_names(body.decode("utf-8", "replace"))
+
+
+def account_roles(saml_b64):
+    """[(account_id, account_name or '', [role_arn, ...])] in assertion order."""
+    by_account = {}
+    for role, _ in roles_from_assertion(saml_b64):
+        roles = by_account.setdefault(role.split(":")[4], [])
+        if role not in roles:
+            roles.append(role)
+    try:
+        names = _account_names(saml_b64) if by_account else {}
+    except (AwsxError, urllib.error.URLError) as e:
+        say(f"awsx: could not read account names from AWS ({e}); using account ids")
+        names = {}
+    return [(account, names.get(account, ""), roles) for account, roles in by_account.items()]
 
 
 def _xml_text(root, name):
@@ -311,10 +307,14 @@ def parse_sts(status, body):
     return creds
 
 
-def assume_role(role_arn, principal_arn, saml_b64, seconds):
+def sts_credentials(saml_b64, role_arn, seconds):
+    """AssumeRoleWithSAML for a role in the assertion. Raises DurationTooLong if the role refuses `seconds`."""
+    principal = dict(roles_from_assertion(saml_b64)).get(role_arn)
+    if not principal:
+        raise AwsxError(f"{role_arn} is not in the SAML response")
     data = urllib.parse.urlencode({
         "Action": "AssumeRoleWithSAML", "Version": "2011-06-15", "RoleArn": role_arn,
-        "PrincipalArn": principal_arn, "SAMLAssertion": saml_b64, "DurationSeconds": str(seconds),
+        "PrincipalArn": principal, "SAMLAssertion": saml_b64, "DurationSeconds": str(seconds),
     }).encode()
     return parse_sts(*_post_form(STS_URL, data))
 
@@ -332,7 +332,7 @@ def write_credentials(path, profile, creds):
         f"x_security_token_expires = {expires.isoformat(timespec='seconds')}",
     ]
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8", errors="surrogateescape") as f:
             lines = f.read().splitlines()
     except FileNotFoundError:
         lines = []
@@ -349,72 +349,11 @@ def write_credentials(path, profile, creds):
     directory = os.path.dirname(path) or "."
     os.makedirs(directory, mode=0o700, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=directory, prefix=".credentials.")
-    with os.fdopen(fd, "w") as f:
-        f.write(text)
-    os.replace(tmp, path)
-
-
-# ── CLI ───────────────────────────────────────────────────────────────────────
-
-def _env_path(name, default):
-    return os.path.expanduser(os.environ.get(name) or default)
-
-
-def _okta_user():
-    user = os.environ.get("AWSX_OKTA_USER")
-    if not user:
-        raise AwsxError("AWSX_OKTA_USER is not set")
-    return user
-
-
-def keychain_password():
-    result = subprocess.run(["security", "find-generic-password", "-s", KEYCHAIN_SERVICE,
-                             "-a", _okta_user(), "-w"], capture_output=True, text=True)
-    if result.returncode != 0:
-        raise AwsxError("no Okta password in the Keychain; run: awsx password")
-    return result.stdout.rstrip("\n")
-
-
-def main(argv):
-    command, args = (argv[1], argv[2:]) if len(argv) > 1 else ("", [])
     try:
-        if command == "saml" and len(args) == 1:
-            client = OktaHttp(os.path.join(_env_path("AWSX_DIR", "~/.aws/awsx"), "okta-cookies.txt"))
-            try:
-                print(okta_saml(client, args[0], _okta_user(), keychain_password))
-            finally:
-                client.save()
-        elif command == "roles" and not args:
-            saml = sys.stdin.read().strip()
-            try:
-                labels = account_labels(saml)
-            except (AwsxError, urllib.error.URLError) as e:
-                say(f"awsx-okta: could not read account names from AWS ({e}); using account ids")
-                labels = {}
-            sys.stdout.write(format_roles(roles_from_assertion(saml), labels))
-        elif command == "sts" and len(args) == 3:
-            profile, role_arn, seconds = args
-            saml = sys.stdin.read().strip()
-            principal = dict(roles_from_assertion(saml)).get(role_arn)
-            if not principal:
-                raise AwsxError(f"{role_arn} is not in the SAML response")
-            creds = assume_role(role_arn, principal, saml, int(seconds))
-            write_credentials(_env_path("AWS_SHARED_CREDENTIALS_FILE", "~/.aws/credentials"), profile, creds)
-        else:
-            say(__doc__.strip())
-            return 2
-    except DurationTooLong:
-        return EXIT_DURATION
-    except AwsxError as e:
-        say(f"awsx-okta: {e}")
-        return 1
-    except urllib.error.URLError as e:
-        say(f"awsx-okta: network error: {e.reason}")
-        return 1
-    except KeyboardInterrupt:
-        return 130
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+        with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except OSError:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise

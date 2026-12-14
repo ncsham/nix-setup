@@ -328,7 +328,7 @@ brew list --cask
 | **homebrew.nix** | Homebrew taps, brews and casks (single attrset). Edit here to add/remove Homebrew formulae and GUI apps. |
 | **home-manager.nix** | Home Manager integration: `useGlobalPkgs`, `useUserPackages`, `extraSpecialArgs`, and `users.<currentUser> = import ./home`. |
 | **home/default.nix** | Home Manager entry: imports (nvim, git, zsh, functions, aws, bat, ssh, wezterm, oh-my-posh, vscode), `homeDirectory`, `stateVersion`. |
-| **home/aws.nix** | `programs.awsx` module: builds `awsx` (`home/aws/awsx.sh`) and `awsx-okta` (`home/aws/awsx_okta.py`), adds `awsp` / `awslogin` (see [AWS Profiles](#aws-profiles-awsx)). |
+| **home/aws.nix** | `programs.awsx` module: builds `awsx` (`home/aws/awsx.py`, `home/aws/awsx_okta.py`), writes `~/.aws/awsx/config`, adds `awsp` / `awslogin` (see [AWS Profiles](#aws-profiles-awsx)). |
 | **home/git.nix** | Git and delta configuration. |
 | **home/zsh.nix** | Zsh: shell aliases and `initContent` (options, plugins, fzf, forgit, env). |
 | **home/functions.nix** | Shell helpers written to `~/.functions` (kubectl, docker, port-forward, etc.). |
@@ -367,14 +367,22 @@ programs.awsx = {
 
 | Command | Action |
 |---------|--------|
-| **awsx password** | Store the Okta password in the macOS Keychain (once, and after a password change) |
+| **awsx password** | Store the Okta password in the macOS Keychain or Windows Credential Manager (once, and after a password change) |
 | **awslogin** `[-f] [tile]` | Sign in (one push covers all tiles while the Okta session lasts), create a profile per account, refresh expired credentials (`-f`: all) |
-| **awsp** `[query]` | Pick a profile with fzf, refresh it if expired, export `AWS_PROFILE` |
+| **awsp** `[query]` | Pick a profile (fzf, or a numbered list without fzf), refresh it if expired, set `AWS_PROFILE` |
 | **awsx ls** | List profiles with account id, tile and credential status |
 | **awsx refresh** `[-f] <profile>` | Refresh one profile if expired (`-f`: always) |
 | **awswho** `[profile]` | Show the caller identity |
 
-Credentials are written to `~/.aws/credentials`; the account index and Okta session cookies are in `~/.aws/awsx/`.
+Credentials are written to `~/.aws/credentials`; the settings (`config`, generated from `programs.awsx`), account index and Okta session cookies are in `~/.aws/awsx/`.
+
+**Windows.** The same Python code runs on Windows 10/11 (Python 3.11+, optionally fzf). In PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/ncsham/nix-setup/main/home/aws/windows/install.ps1 | iex
+```
+
+It installs into `~\.awsx`, asks for the Okta username and tile links, adds `awsp` / `awslogin` / `awswho` to the PowerShell profiles and an `awsx` command to the user `PATH`, and stores the password in Credential Manager. Re-run it to update.
 
 ---
 
